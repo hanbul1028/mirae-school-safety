@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Building2,
+  CheckCircle2,
+  Download,
+  Printer,
+  RotateCcw,
+  Upload,
+  X,
+} from 'lucide-react';
 import {
   ChecklistFilterState,
   CriteriaChecklistView,
@@ -8,10 +17,12 @@ import { ExportModal } from './components/ExportModal';
 import { MasterDocModal } from './components/MasterDocModal';
 import { PrintReportView } from './components/PrintReportView';
 import { PriorityDeductionBanner } from './components/PriorityDeductionBanner';
+import { ResetSchoolModal } from './components/ResetSchoolModal';
+import { SchoolGateScreen } from './components/SchoolGateScreen';
 import { ScoreSimulatorView } from './components/ScoreSimulatorView';
 import { SharedDocumentsView } from './components/SharedDocumentsView';
 import { SummaryDashboard } from './components/SummaryDashboard';
-import { CRITERIA, createDefaultState, MASTER_DOCS } from './data/highSchoolData';
+import { CRITERIA, createDefaultState } from './data/highSchoolData';
 import {
   AppPersistedState,
   DocUserState,
@@ -19,11 +30,24 @@ import {
   FulfillmentChoice,
   SchoolMeta,
 } from './types/certification';
+import { parseBackupJson, triggerFileDownload } from './utils/exportUtils';
+import {
+  buildBackupFilename,
+  buildCleanBackupJson,
+  loadSchoolState,
+  mergeWithDefaults,
+  migrateLegacyDataIfNeeded,
+  normalizeSchoolCode,
+  saveSchoolState,
+} from './utils/schoolStorage';
 import { computeOverallSummary } from './utils/scoring';
 
-const STORAGE_KEY = 'hs_edu_safety_cert_v1';
-
 type MainViewTab = 'checklist' | 'shared' | 'simulator';
+
+interface ActiveWorkspace {
+  code: string;
+  state: AppPersistedState;
+}
 
 const DEFAULT_FILTERS: ChecklistFilterState = {
   domain: 'ALL',
@@ -34,130 +58,109 @@ const DEFAULT_FILTERS: ChecklistFilterState = {
   onlyDeductionActive: false,
 };
 
-function mergeWithDefaults(raw: Partial<AppPersistedState> | null): AppPersistedState {
-  const base = createDefaultState();
-  if (!raw || typeof raw !== 'object') return base;
-
-  const docs: AppPersistedState['docs'] = { ...base.docs };
-  if (raw.docs && typeof raw.docs === 'object') {
-    for (const def of MASTER_DOCS) {
-      const saved = raw.docs[def.docKey];
-      if (saved && typeof saved === 'object') {
-        docs[def.docKey] = {
-          ...base.docs[def.docKey],
-          ...saved,
-          attachmentUrl:
-            typeof saved.attachmentUrl === 'string' && !saved.attachmentUrl.startsWith('blob:')
-              ? saved.attachmentUrl
-              : '',
-        };
-      }
-    }
-  }
-
-  const criteria: AppPersistedState['criteria'] = { ...base.criteria };
-  if (raw.criteria && typeof raw.criteria === 'object') {
-    for (const c of CRITERIA) {
-      const saved = raw.criteria[c.id];
-      if (saved && typeof saved === 'object') {
-        criteria[c.id] = {
-          fulfillment: saved.fulfillment ?? base.criteria[c.id].fulfillment,
-          memo: typeof saved.memo === 'string' ? saved.memo : '',
-          deductions: {
-            ...base.criteria[c.id].deductions,
-            ...(saved.deductions ?? {}),
-          },
-          bonuses: {
-            ...base.criteria[c.id].bonuses,
-            ...(saved.bonuses ?? {}),
-          },
-        };
-      }
-    }
-  }
-
-  return {
-    version: 1,
-    preset: 'high_school',
-    schoolMeta: {
-      ...base.schoolMeta,
-      ...(raw.schoolMeta ?? {}),
-    },
-    docs,
-    criteria,
-    lastSavedAt: raw.lastSavedAt,
-  };
-}
-
-function loadInitialState(): AppPersistedState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createDefaultState();
-    return mergeWithDefaults(JSON.parse(raw));
-  } catch {
-    return createDefaultState();
-  }
-}
-
 export default function App() {
-  const [state, setState] = useState<AppPersistedState>(loadInitialState);
+  useEffect(() => {
+    migrateLegacyDataIfNeeded();
+  }, []);
+
+  const [workspace, setWorkspace] = useState<ActiveWorkspace | null>(null);
+
   const [activeTab, setActiveTab] = useState<MainViewTab>('checklist');
   const [filters, setFilters] = useState<ChecklistFilterState>(DEFAULT_FILTERS);
   const [editingDocKey, setEditingDocKey] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
   const [highlightedCriterionId, setHighlightedCriterionId] = useState<string | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
-  // Auto-save to localStorage
+  const headerJsonInputRef = useRef<HTMLInputElement>(null);
+
+  const showToast = useCallback((tone: 'success' | 'error', text: string) => {
+    setToast({ tone, text });
+  }, []);
+
   useEffect(() => {
-    try {
-      const cleanedDocs: AppPersistedState['docs'] = {};
-      for (const [k, v] of Object.entries(state.docs)) {
-        cleanedDocs[k] = {
-          ...v,
-          attachmentUrl: v.attachmentUrl.startsWith('blob:') ? '' : v.attachmentUrl,
-        };
-      }
-      const toSave: AppPersistedState = {
-        ...state,
-        docs: cleanedDocs,
-        lastSavedAt: new Date().toISOString(),
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
-      if (storageWarning) setStorageWarning(null);
-    } catch {
-      setStorageWarning(
-        '브라우저 저장 용량이 초과되어 대용량 첨부 이미지는 저장되지 않을 수 있습니다. JSON 백업을 권장합니다.'
-      );
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  // Auto-save strictly to `school_safety_${workspace.code}`
+  useEffect(() => {
+    if (!workspace) return;
+    const res = saveSchoolState(workspace.code, workspace.state);
+    if (!res.ok && res.error) {
+      setStorageWarning(res.error);
+    } else if (storageWarning) {
+      setStorageWarning(null);
     }
-  }, [state]);
+  }, [workspace]);
 
-  const summary = useMemo(() => computeOverallSummary(state), [state]);
-
-  const handleUpdateSchoolMeta = useCallback((patch: Partial<SchoolMeta>) => {
-    setState((prev) => ({
-      ...prev,
-      schoolMeta: { ...prev.schoolMeta, ...patch },
-    }));
+  const handleEnterSchool = useCallback((rawCode: string, optionalSchoolName?: string) => {
+    const code = normalizeSchoolCode(rawCode);
+    const loadedState = loadSchoolState(code, optionalSchoolName);
+    // Ensure new school space is written right away so it shows up cleanly in savedSchools
+    saveSchoolState(code, loadedState);
+    setWorkspace({ code, state: loadedState });
+    setActiveTab('checklist');
+    setFilters(DEFAULT_FILTERS);
+    setEditingDocKey(null);
+    setExportOpen(false);
+    setResetModalOpen(false);
+    setToast(null);
   }, []);
 
-  const handleUpdateDoc = useCallback((docKey: string, patch: Partial<DocUserState>) => {
-    setState((prev) => ({
-      ...prev,
-      docs: {
-        ...prev.docs,
-        [docKey]: {
-          ...prev.docs[docKey],
-          ...patch,
-          updatedAt: new Date().toISOString(),
+  const handleSwitchSchool = useCallback(() => {
+    setWorkspace(null);
+    setEditingDocKey(null);
+    setExportOpen(false);
+    setResetModalOpen(false);
+  }, []);
+
+  const updateWorkspaceState = useCallback(
+    (updater: (prev: AppPersistedState) => AppPersistedState) => {
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          state: updater(prev.state),
+        };
+      });
+    },
+    []
+  );
+
+  const handleUpdateSchoolMeta = useCallback(
+    (patch: Partial<SchoolMeta>) => {
+      updateWorkspaceState((prev) => ({
+        ...prev,
+        schoolMeta: { ...prev.schoolMeta, ...patch },
+      }));
+    },
+    [updateWorkspaceState]
+  );
+
+  const handleUpdateDoc = useCallback(
+    (docKey: string, patch: Partial<DocUserState>) => {
+      updateWorkspaceState((prev) => ({
+        ...prev,
+        docs: {
+          ...prev.docs,
+          [docKey]: {
+            ...prev.docs[docKey],
+            ...patch,
+            updatedAt: new Date().toISOString(),
+          },
         },
-      },
-    }));
-  }, []);
+      }));
+    },
+    [updateWorkspaceState]
+  );
 
   const handleUpdateFulfillment = useCallback(
     (criterionId: string, fulfillment: FulfillmentChoice) => {
-      setState((prev) => ({
+      updateWorkspaceState((prev) => ({
         ...prev,
         criteria: {
           ...prev.criteria,
@@ -168,25 +171,28 @@ export default function App() {
         },
       }));
     },
-    []
+    [updateWorkspaceState]
   );
 
-  const handleUpdateCriterionMemo = useCallback((criterionId: string, memo: string) => {
-    setState((prev) => ({
-      ...prev,
-      criteria: {
-        ...prev.criteria,
-        [criterionId]: {
-          ...prev.criteria[criterionId],
-          memo,
+  const handleUpdateCriterionMemo = useCallback(
+    (criterionId: string, memo: string) => {
+      updateWorkspaceState((prev) => ({
+        ...prev,
+        criteria: {
+          ...prev.criteria,
+          [criterionId]: {
+            ...prev.criteria[criterionId],
+            memo,
+          },
         },
-      },
-    }));
-  }, []);
+      }));
+    },
+    [updateWorkspaceState]
+  );
 
   const handleToggleDeduction = useCallback(
     (criterionId: string, ruleId: string, active: boolean) => {
-      setState((prev) => {
+      updateWorkspaceState((prev) => {
         const current = prev.criteria[criterionId];
         const prevDed = current?.deductions?.[ruleId] ?? { active: false, quantity: 1 };
         return {
@@ -204,12 +210,12 @@ export default function App() {
         };
       });
     },
-    []
+    [updateWorkspaceState]
   );
 
   const handleChangeDeductionQty = useCallback(
     (criterionId: string, ruleId: string, quantity: number) => {
-      setState((prev) => {
+      updateWorkspaceState((prev) => {
         const current = prev.criteria[criterionId];
         const prevDed = current?.deductions?.[ruleId] ?? { active: true, quantity: 1 };
         return {
@@ -227,12 +233,12 @@ export default function App() {
         };
       });
     },
-    []
+    [updateWorkspaceState]
   );
 
   const handleToggleBonus = useCallback(
     (criterionId: string, ruleId: string, active: boolean) => {
-      setState((prev) => {
+      updateWorkspaceState((prev) => {
         const current = prev.criteria[criterionId];
         return {
           ...prev,
@@ -249,11 +255,11 @@ export default function App() {
         };
       });
     },
-    []
+    [updateWorkspaceState]
   );
 
   const handleClearAllDeductions = useCallback(() => {
-    setState((prev) => {
+    updateWorkspaceState((prev) => {
       const nextCriteria = { ...prev.criteria };
       for (const c of CRITERIA) {
         const current = nextCriteria[c.id];
@@ -266,10 +272,10 @@ export default function App() {
       }
       return { ...prev, criteria: nextCriteria };
     });
-  }, []);
+  }, [updateWorkspaceState]);
 
   const handleSimulateFullCompliance = useCallback(() => {
-    setState((prev) => {
+    updateWorkspaceState((prev) => {
       const nextCriteria = { ...prev.criteria };
       for (const c of CRITERIA) {
         const current = nextCriteria[c.id];
@@ -282,7 +288,7 @@ export default function App() {
       }
       return { ...prev, criteria: nextCriteria };
     });
-  }, []);
+  }, [updateWorkspaceState]);
 
   const handleJumpToCriterion = useCallback((criterionId: string) => {
     setActiveTab('checklist');
@@ -304,39 +310,176 @@ export default function App() {
     setFilters((prev) => ({ ...prev, domain }));
   }, []);
 
-  const handleRestoreState = useCallback((restored: AppPersistedState) => {
-    setState(mergeWithDefaults(restored));
-  }, []);
+  const handleRestoreState = useCallback(
+    (restored: AppPersistedState) => {
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const merged = mergeWithDefaults(restored, prev.state.schoolMeta.schoolName);
+        return { code: prev.code, state: merged };
+      });
+    },
+    []
+  );
 
-  const handleResetDefaults = useCallback(() => {
-    setState(createDefaultState());
+  const handleResetCurrentSchool = useCallback(() => {
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const fresh = createDefaultState();
+      fresh.schoolMeta.schoolName = prev.state.schoolMeta.schoolName;
+      return { code: prev.code, state: fresh };
+    });
     setFilters(DEFAULT_FILTERS);
-  }, []);
+    setResetModalOpen(false);
+    showToast('success', '현재 학교 공간의 체크 상태와 입력값이 고등학교 기본값으로 초기화되었습니다.');
+  }, [showToast]);
+
+  const handleHeaderExportJson = useCallback(() => {
+    if (!workspace) return;
+    const filename = buildBackupFilename(workspace.state.schoolMeta.schoolName, workspace.code);
+    triggerFileDownload(
+      buildCleanBackupJson(workspace.state),
+      filename,
+      'application/json;charset=utf-8;'
+    );
+    showToast('success', `백업 파일(${filename})이 다운로드되었습니다.`);
+  }, [workspace, showToast]);
+
+  const handleHeaderImportJson = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file || !workspace) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        const parsed = parseBackupJson(text);
+        if (!parsed) {
+          showToast(
+            'error',
+            '유효한 백업 JSON 파일이 아닙니다. 이 앱에서 내보낸 .json 백업 파일을 선택하세요.'
+          );
+          return;
+        }
+        handleRestoreState(parsed);
+        showToast(
+          'success',
+          `백업 파일이 현재 학교 공간(${workspace.code})에 복원되었습니다.`
+        );
+      };
+      reader.readAsText(file, 'utf-8');
+      e.target.value = '';
+    },
+    [workspace, handleRestoreState, showToast]
+  );
+
+  const summary = useMemo(
+    () => (workspace ? computeOverallSummary(workspace.state) : null),
+    [workspace]
+  );
+
+  // First Screen: School Access Code Gate
+  if (!workspace || !summary) {
+    return <SchoolGateScreen onEnterSchool={handleEnterSchool} />;
+  }
+
+  const { code: schoolCode, state } = workspace;
 
   return (
     <>
       <div className="min-h-screen flex flex-col no-print">
-        {/* Top Bar Contract: Single Row, 3 Zones separated by gap-8 */}
-        <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
-          <div className="max-w-[1320px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
-            {/* Zone 1: Single-line Brand Title */}
-            <button
-              type="button"
-              onClick={() => setActiveTab('checklist')}
-              className="text-base sm:text-lg font-bold tracking-tight text-[#1E3A5F] whitespace-nowrap shrink-0 text-left"
-            >
-              교육시설안전인증 연계 신설학교 시설관리 가이드
-            </button>
+        {/* Top Header */}
+        <header className="bg-white border-b border-slate-200">
+          {/* Primary Header Row: Brand + School Code Badge + Backup/Reset/Print Actions */}
+          <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            {/* Left: Brand + Active School Badge + Switch */}
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('checklist')}
+                className="text-sm sm:text-base font-bold tracking-tight text-[#1E3A5F] whitespace-nowrap shrink-0 text-left"
+              >
+                교육시설안전인증 연계 신설학교 시설관리 가이드
+              </button>
 
-            {/* Zone 2: Concise single-line navigation links */}
+              <span className="hidden sm:inline text-slate-300" aria-hidden="true">
+                |
+              </span>
+
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-[#EEF3F8] text-[#1E3A5F] border border-[#CBD8E6] rounded whitespace-nowrap shrink-0">
+                <Building2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-semibold max-w-[140px] truncate">
+                  {state.schoolMeta.schoolName || schoolCode}
+                </span>
+                <span className="text-[#1E3A5F]/40" aria-hidden="true">/</span>
+                <span className="font-mono-num font-bold">{schoolCode}</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSwitchSchool}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                학교 전환
+              </button>
+            </div>
+
+            {/* Right: Direct Backup Export / Import / School Reset / Print-CSV Controls */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleHeaderExportJson}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-[#1E3A5F]" />
+                백업 내보내기 (JSON)
+              </button>
+
+              <input
+                ref={headerJsonInputRef}
+                type="file"
+                accept="application/json,.json"
+                onChange={handleHeaderImportJson}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => headerJsonInputRef.current?.click()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Upload className="w-3.5 h-3.5 text-[#1E3A5F]" />
+                백업 불러오기 (JSON)
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 rounded hover:bg-red-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                이 학교 초기화
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setExportOpen(true)}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#1E3A5F] rounded hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                CSV · 인쇄
+              </button>
+            </div>
+          </div>
+
+          {/* Workspace Navigation Tabs Row */}
+          <div className="border-t border-slate-200 bg-slate-50/80">
             <nav
-              aria-label="주요 메뉴"
-              className="hidden md:flex items-center gap-6 text-sm font-medium"
+              aria-label="작업 메뉴"
+              className="max-w-[1320px] mx-auto px-4 sm:px-6 flex items-center gap-6 overflow-x-auto text-xs sm:text-sm font-medium"
             >
               <button
                 type="button"
                 onClick={() => setActiveTab('checklist')}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2.5 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'checklist'
                     ? 'text-[#1E3A5F] border-[#1E3A5F] font-semibold'
                     : 'text-slate-600 border-transparent hover:text-slate-900'
@@ -347,7 +490,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('shared')}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2.5 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'shared'
                     ? 'text-[#1E3A5F] border-[#1E3A5F] font-semibold'
                     : 'text-slate-600 border-transparent hover:text-slate-900'
@@ -358,7 +501,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setActiveTab('simulator')}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                className={`py-2.5 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                   activeTab === 'simulator'
                     ? 'text-[#1E3A5F] border-[#1E3A5F] font-semibold'
                     : 'text-slate-600 border-transparent hover:text-slate-900'
@@ -367,60 +510,35 @@ export default function App() {
                 점수·가감점 분석
               </button>
             </nav>
-
-            {/* Zone 3: 1 Primary Action */}
-            <div className="flex items-center shrink-0">
-              <button
-                type="button"
-                onClick={() => setExportOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#1E3A5F] rounded hover:bg-[#162C49] transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                내보내기 · 인쇄
-              </button>
-            </div>
-          </div>
-
-          {/* Mobile Nav Bar (only visible < md, non-bloated single row) */}
-          <div className="md:hidden border-t border-slate-200 px-3 py-1.5 bg-slate-50 flex items-center gap-1 overflow-x-auto">
-            <button
-              type="button"
-              onClick={() => setActiveTab('checklist')}
-              className={`flex-1 px-2.5 py-1.5 text-xs font-semibold rounded whitespace-nowrap ${
-                activeTab === 'checklist'
-                  ? 'bg-[#1E3A5F] text-white'
-                  : 'text-slate-700 hover:bg-slate-200/70'
-              }`}
-            >
-              항목별 체크
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('shared')}
-              className={`flex-1 px-2.5 py-1.5 text-xs font-semibold rounded whitespace-nowrap ${
-                activeTab === 'shared'
-                  ? 'bg-[#1E3A5F] text-white'
-                  : 'text-slate-700 hover:bg-slate-200/70'
-              }`}
-            >
-              공통 서류함 ({summary.sharedDocsAcquired}/{summary.sharedDocsTotal})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('simulator')}
-              className={`flex-1 px-2.5 py-1.5 text-xs font-semibold rounded whitespace-nowrap ${
-                activeTab === 'simulator'
-                  ? 'bg-[#1E3A5F] text-white'
-                  : 'text-slate-700 hover:bg-slate-200/70'
-              }`}
-            >
-              점수 분석
-            </button>
           </div>
         </header>
 
         {/* Main Workspace Container */}
         <main className="flex-1 max-w-[1320px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+          {toast && (
+            <div
+              role="status"
+              className={`flex items-center justify-between gap-3 px-4 py-2.5 text-xs font-medium rounded border ${
+                toast.tone === 'success'
+                  ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                  : 'bg-red-50 text-red-900 border-red-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                {toast.text}
+              </span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                aria-label="알림 닫기"
+                className="p-0.5 hover:opacity-70"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {storageWarning && (
             <div className="px-4 py-2.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded">
               {storageWarning}
@@ -492,7 +610,7 @@ export default function App() {
               2021년 9월 가이드라인 기준 (최신 고시·운영규정 및 관할 교육청·인증기관 지침 대조 필요)
             </p>
             <p className="text-slate-400">
-              입력 데이터는 사용자 브라우저(localStorage)에 자동 저장됩니다
+              현재 학교 공간({schoolCode})의 입력값은 이 브라우저에 독립 자동 저장됩니다
             </p>
           </div>
         </footer>
@@ -507,18 +625,28 @@ export default function App() {
         onJumpToCriterion={handleJumpToCriterion}
       />
 
-      {/* Export / Print / JSON Backup Modal */}
+      {/* Export / Print / CSV Modal */}
       <ExportModal
         open={exportOpen}
+        schoolCode={schoolCode}
         state={state}
         summary={summary}
         onClose={() => setExportOpen(false)}
         onRestoreState={handleRestoreState}
-        onResetDefaults={handleResetDefaults}
+        onResetDefaults={handleResetCurrentSchool}
+      />
+
+      {/* Current School Only Reset Confirmation Modal */}
+      <ResetSchoolModal
+        open={resetModalOpen}
+        schoolName={state.schoolMeta.schoolName || schoolCode}
+        schoolCode={schoolCode}
+        onCancel={() => setResetModalOpen(false)}
+        onConfirm={handleResetCurrentSchool}
       />
 
       {/* A4 Print Report View */}
-      <PrintReportView state={state} summary={summary} />
+      <PrintReportView schoolCode={schoolCode} state={state} summary={summary} />
     </>
   );
 }

@@ -4,11 +4,16 @@ import { AppPersistedState, DomainId, OverallScoreSummary } from '../types/certi
 import { getCertificationDeadlineInfo, getCriterionScore, getEstimatedGrade } from '../utils/scoring';
 
 interface PrintReportViewProps {
+  schoolCode: string;
   state: AppPersistedState;
   summary: OverallScoreSummary;
 }
 
-export const PrintReportView: React.FC<PrintReportViewProps> = ({ state, summary }) => {
+export const PrintReportView: React.FC<PrintReportViewProps> = ({
+  schoolCode,
+  state,
+  summary,
+}) => {
   const deadlineInfo = getCertificationDeadlineInfo(state.schoolMeta.approvalDate);
   const grade = getEstimatedGrade(summary);
   const today = new Date().toISOString().slice(0, 10);
@@ -26,14 +31,16 @@ export const PrintReportView: React.FC<PrintReportViewProps> = ({ state, summary
           </div>
           <div className="text-right text-xs font-mono-num text-slate-600">
             <div>출력일: {today}</div>
-            <div>프리셋: 고등학교 기준</div>
+            <div>접속 코드: {schoolCode} · 고등학교 기준</div>
           </div>
         </div>
 
         <div className="mt-3 grid grid-cols-3 gap-2 text-xs border border-slate-300 p-2.5 bg-slate-50">
           <div>
-            <span className="text-slate-500">학교명: </span>
-            <strong>{state.schoolMeta.schoolName || '미입력'}</strong>
+            <span className="text-slate-500">학교명 / 코드: </span>
+            <strong>
+              {state.schoolMeta.schoolName || '미입력'} ({schoolCode})
+            </strong>
           </div>
           <div>
             <span className="text-slate-500">사용승인일: </span>

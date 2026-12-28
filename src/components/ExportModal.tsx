@@ -11,9 +11,15 @@ import {
 } from 'lucide-react';
 import { AppPersistedState, OverallScoreSummary } from '../types/certification';
 import { generateCsvContent, parseBackupJson, triggerFileDownload } from '../utils/exportUtils';
+import {
+  buildBackupFilename,
+  buildCleanBackupJson,
+  formatCompactDate,
+} from '../utils/schoolStorage';
 
 interface ExportModalProps {
   open: boolean;
+  schoolCode: string;
   state: AppPersistedState;
   summary: OverallScoreSummary;
   onClose: () => void;
@@ -23,6 +29,7 @@ interface ExportModalProps {
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   open,
+  schoolCode,
   state,
   summary,
   onClose,
@@ -35,14 +42,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   if (!open) return null;
 
-  const dateStamp = new Date().toISOString().slice(0, 10);
-  const safeSchool = (state.schoolMeta.schoolName || '신설고등학교').replace(/[\\/:*?"<>|]/g, '_');
+  const dateStamp = formatCompactDate();
+  const safeSchool = (state.schoolMeta.schoolName || '신설학교')
+    .trim()
+    .replace(/[\\/:*?"<>|\s]+/g, '_');
 
   const handleDownloadCsv = () => {
     const csv = generateCsvContent(state, summary);
     triggerFileDownload(
       csv,
-      `${safeSchool}_교육시설안전인증_서류및점수_${dateStamp}.csv`,
+      `${safeSchool}_${schoolCode}_교육시설안전인증_${dateStamp}.csv`,
       'text/csv;charset=utf-8;'
     );
     setFeedback({
@@ -52,22 +61,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const handleDownloadJson = () => {
-    // Strip transient blob: URLs before JSON export
-    const cleanedDocs: AppPersistedState['docs'] = {};
-    for (const [k, v] of Object.entries(state.docs)) {
-      cleanedDocs[k] = {
-        ...v,
-        attachmentUrl: v.attachmentUrl.startsWith('blob:') ? '' : v.attachmentUrl,
-      };
-    }
-    const payload: AppPersistedState = {
-      ...state,
-      docs: cleanedDocs,
-      lastSavedAt: new Date().toISOString(),
-    };
     triggerFileDownload(
-      JSON.stringify(payload, null, 2),
-      `${safeSchool}_안전인증_백업_${dateStamp}.json`,
+      buildCleanBackupJson(state),
+      buildBackupFilename(state.schoolMeta.schoolName, schoolCode),
       'application/json;charset=utf-8;'
     );
     setFeedback({
@@ -93,7 +89,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       onRestoreState(parsed);
       setFeedback({
         tone: 'success',
-        text: '백업 데이터가 정상적으로 복원되었습니다.',
+        text: `백업 데이터가 현재 학교 공간(${schoolCode})에 복원되었습니다.`,
       });
     };
     reader.readAsText(file, 'utf-8');
@@ -120,9 +116,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-4 bg-slate-50 border-b border-slate-200">
-          <h3 id="export-modal-title" className="text-base font-bold text-slate-900">
-            보고서 인쇄 · 내보내기 · 백업 관리
-          </h3>
+          <div>
+            <h3 id="export-modal-title" className="text-base font-bold text-slate-900">
+              보고서 인쇄 · CSV 내보내기 · 백업 관리
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              현재 작업 공간: {state.schoolMeta.schoolName}{' '}
+              <span className="font-mono-num">({schoolCode})</span>
+            </p>
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -150,7 +152,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-md overflow-hidden">
             <div className="p-3.5 flex items-center justify-between gap-3">
               <div>
-                <div className="text-sm font-semibold text-slate-900">인쇄용 보고서 (A4 공문서 양식)</div>
+                <div className="text-sm font-semibold text-slate-900">
+                  인쇄용 보고서 (A4 공문서 양식)
+                </div>
                 <p className="text-xs text-slate-500">
                   분야별 시뮬레이션 점수, 감점 목록, 전체 서류 확보 현황을 A4 인쇄/PDF로 출력
                 </p>
@@ -186,7 +190,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div>
                 <div className="text-sm font-semibold text-slate-900">JSON 데이터 백업 / 복원</div>
                 <p className="text-xs text-slate-500">
-                  담당자 인수인계 또는 타 PC 이동을 위한 전체 입력 데이터 백업·복원
+                  담당자 공유·타 PC 이동용 현재 학교 공간 백업 및 복원
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -223,7 +227,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <div className="flex items-center justify-between gap-3">
                 <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
                   <FileJson className="w-3.5 h-3.5" />
-                  모든 입력값은 브라우저(localStorage)에 자동 저장됩니다.
+                  학교 코드({schoolCode})별로 브라우저에 분리 저장됩니다.
                 </span>
                 <button
                   type="button"
@@ -231,14 +235,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:underline whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  기본값 초기화
+                  이 학교 초기화
                 </button>
               </div>
             ) : (
               <div className="p-3 bg-red-50 border border-red-200 rounded flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-red-800">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
-                  모든 체크·메모·시뮬레이션 값을 고등학교 기본 프리셋으로 초기화할까요?
+                  {state.schoolMeta.schoolName} ({schoolCode}) 데이터만 고등학교 기본값으로 초기화할까요?
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -255,7 +259,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       setConfirmReset(false);
                       setFeedback({
                         tone: 'success',
-                        text: '고등학교 기본 프리셋으로 초기화되었습니다.',
+                        text: `${schoolCode} 공간이 고등학교 기본값으로 초기화되었습니다.`,
                       });
                     }}
                     className="px-2.5 py-1 bg-red-700 text-white font-semibold rounded hover:bg-red-800"
