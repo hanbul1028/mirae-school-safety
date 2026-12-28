@@ -1,0 +1,6 @@
+{
+  "name": "고등학교 교육시설안전인증 준비 가이드 & 점수 시뮬레이터",
+  "description": "신설 고등학교 개교 및 본인증(사용승인 후 2년 이내) 대비를 위한 중복 서류 자동 연동 체크리스트 및 가·감점 점수 시뮬레이터",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
